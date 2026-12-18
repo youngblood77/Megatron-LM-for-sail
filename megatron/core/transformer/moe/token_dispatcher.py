@@ -54,6 +54,12 @@ from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
 """ We use the following notation throughout this file:
      H: hidden size
      B: micro batch size
@@ -387,6 +393,16 @@ class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
         return hidden_states.view(self.hidden_shape)
 
 
+if triton is not None:
+
+    @triton.jit
+    def _clear_zero_weight_rows(tokens, probs, WIDTH: tl.constexpr):
+        """Avoid touching the packed BF16 payload for nonzero expert weights."""
+        row = tl.program_id(0)
+        if tl.load(probs + row) == 0.0:
+            tl.store(tokens + row.to(tl.int64) * WIDTH + tl.arange(0, WIDTH), 0.0)
+
+
 class MoEFusedTransportDispatcher(MoETokenDispatcher):
     """Run the all-to-all stages with TE's single-use dispatch handles.
 
@@ -434,8 +450,22 @@ class MoEFusedTransportDispatcher(MoETokenDispatcher):
         try:
             # Native permute writes +0 for these slots but its backward still
             # gathers every selected row. Keep TE's routing and gradient intact.
-            with torch.no_grad():
-                hidden_states.masked_fill_(probs.reshape(-1, 1) == 0, 0)
+            rows = probs.numel()
+            if (
+                triton is not None
+                and hidden_states.is_cuda
+                and probs.device == hidden_states.device
+                and rows
+                and hidden_states.shape == (rows, 2048)
+                and hidden_states.is_contiguous()
+                and probs.is_contiguous()
+            ):
+                _clear_zero_weight_rows[(rows,)](hidden_states, probs, 2048, num_warps=1)
+                # Raw stores must invalidate saved tensors just like masked_fill_.
+                torch.autograd.graph.increment_version(hidden_states)
+            else:
+                with torch.no_grad():
+                    hidden_states.masked_fill_(probs.reshape(-1, 1) == 0, 0)
         except Exception:
             self.abort()
             raise

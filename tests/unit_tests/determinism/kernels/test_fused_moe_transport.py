@@ -136,12 +136,18 @@ def test_six_stages_and_cleanup():
         assert dispatcher._handle is None
 
 
-def test_selected_zero_weight_matches_fused_permute():
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_selected_zero_weight_matches_fused_permute(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Requires a CUDA device")
     dispatcher = MoEFusedTransportDispatcher(Mock(), Mock(), _groups())
-    x = torch.ones(3, 2048, dtype=torch.bfloat16, requires_grad=True)
-    probs = torch.tensor([0.0, -0.0, 0.25], requires_grad=True)
+    x = torch.ones(3, 2048, dtype=torch.bfloat16, device=device, requires_grad=True)
+    probs = torch.tensor([0.0, -0.0, 0.25], device=device, requires_grad=True)
     dispatcher._counts = torch.tensor([3])
-    tokens, counts, weights = dispatcher.dispatch_postprocess(x.clone(), probs)
+    packed = x.clone()
+    before = packed._version
+    tokens, counts, weights = dispatcher.dispatch_postprocess(packed, probs)
+    assert tokens is packed and tokens._version == before + 1
     assert counts.tolist() == [3] and weights is probs
     assert bytes_equal(tokens[:2], torch.zeros_like(x[:2]))
     assert bytes_equal(tokens[2], x[2])
